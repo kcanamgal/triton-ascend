@@ -24,6 +24,7 @@
 #include "ascend/include/DynamicCVPipeline/Common/Utils.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
 #include "llvm/Support/Debug.h"
+#include <algorithm>
 #include <optional>
 
 static constexpr const char *DEBUG_TYPE = "AddControlFlowConditionUtils";
@@ -490,6 +491,135 @@ bool isFlowOptEnabled(const triton::ControlFlowConditionInfo *info) {
   return info->crossCoreBufferCount >
              triton::CROSS_CORE_BUFFER_COUNT_THRESHOLD &&
          info->intraCoreBufferCount > triton::INTRA_CORE_BUFFER_COUNT_THRESHOLD;
+}
+
+//===----------------------------------------------------------------------===//
+// if-block dependency graph helpers
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+// ssbuffer.main_loop id of the main loop that contains `ifOp`, -1 when none.
+int owningMainLoopId(scf::IfOp ifOp) {
+  for (Operation *op = ifOp->getParentOp(); op; op = op->getParentOp()) {
+    if (!CVPipeline::isMainLoopOp(op))
+      continue;
+    if (auto id = op->getAttrOfType<IntegerAttr>(CVPipeline::kMainLoop))
+      return static_cast<int>(id.getInt());
+    return -1;
+  }
+  return -1;
+}
+
+} // namespace
+
+void computeBlockDepths(
+    const llvm::DenseMap<scf::IfOp, llvm::SmallVector<
+                             std::pair<scf::IfOp, triton::IfBlockDepKind>>>
+        &ifBlockDAG,
+    llvm::DenseMap<scf::IfOp, int> &depths,
+    llvm::DenseMap<scf::IfOp, llvm::DenseSet<scf::IfOp>> &ancestors) {
+  // Every block of the graph, and the number of its producers.
+  llvm::SmallVector<scf::IfOp> nodes;
+  llvm::DenseMap<scf::IfOp, int> inDegree;
+  auto addNode = [&](scf::IfOp node) {
+    if (!inDegree.count(node)) {
+      nodes.push_back(node);
+    }
+  };
+  for (auto &entry : ifBlockDAG) {
+    addNode(entry.first);
+    for (auto &edge : entry.second) {
+      addNode(edge.first);
+      inDegree[edge.first]++;
+    }
+  }
+
+  // The blocks that open a chain are on depth one. The others get their depth
+  // from their producers, the graph is walked in topological order.
+  llvm::SmallVector<scf::IfOp> ready;
+  for (scf::IfOp node : nodes) {
+    if (inDegree.lookup(node) == 0) {
+      depths[node] = 1;
+      ready.push_back(node);
+    }
+  }
+
+  while (!ready.empty()) {
+    scf::IfOp node = ready.pop_back_val();
+    auto it = ifBlockDAG.find(node);
+    if (it == ifBlockDAG.end()) {
+      continue;
+    }
+    for (auto &edge : it->second) {
+      int step = (edge.second == triton::IfBlockDepKind::CrossCore) ? 1 : 0;
+      int candidate = depths.lookup(node) + step;
+      int &depth = depths[edge.first];
+      if (candidate > depth) {
+        depth = candidate;
+      }
+      // The consumer depends on the producer, and on everything the producer
+      // depends on.
+      llvm::DenseSet<scf::IfOp> &consumerAncestors = ancestors[edge.first];
+      consumerAncestors.insert(node);
+      for (scf::IfOp ancestor : ancestors.lookup(node)) {
+        consumerAncestors.insert(ancestor);
+      }
+      if (--inDegree[edge.first] == 0) {
+        ready.push_back(edge.first);
+      }
+    }
+  }
+}
+
+LoopRoundModel computeLoopRoundModel(
+    const llvm::DenseMap<scf::IfOp, llvm::SmallVector<
+                             std::pair<scf::IfOp, triton::IfBlockDepKind>>>
+        &ifBlockDAG,
+    int mainLoopId, int intraCapacity, int crossCoreCapacity) {
+  LoopRoundModel model;
+  if (ifBlockDAG.empty()) {
+    return model;
+  }
+
+  // The depth of a block already counts exactly the cross-core hops of its
+  // longest producer chain, so the chain's data depth is maxDepth - 1.
+  llvm::DenseMap<scf::IfOp, int> depths;
+  llvm::DenseMap<scf::IfOp, llvm::DenseSet<scf::IfOp>> ancestors;
+  computeBlockDepths(ifBlockDAG, depths, ancestors);
+  int maxDepth = 0;
+  for (auto &entry : depths) {
+    if (mainLoopId >= 0 && owningMainLoopId(entry.first) != mainLoopId) {
+      continue;
+    }
+    maxDepth = std::max(maxDepth, entry.second);
+  }
+  model.chainDepth = std::max(0, maxDepth - 1);
+
+  // Worst-case cycle mean over the dependency edges: the consumer waits for
+  // the producer (data latency), the producer waits for the consumer to free
+  // the slot (anti-dependency latency). Both latencies are measured in rounds;
+  // the guards are read at the head of the round, so a cross-core edge costs
+  // one round in each direction and an intra-core edge only costs the
+  // anti-dependency round.
+  const int intraCap = std::max(1, intraCapacity);
+  const int crossCap = std::max(1, crossCoreCapacity);
+  const int antiLatency = 1;
+  int mu = 1;
+  for (auto &entry : ifBlockDAG) {
+    if (mainLoopId >= 0 && owningMainLoopId(entry.first) != mainLoopId) {
+      continue;
+    }
+    for (auto &edge : entry.second) {
+      const bool cross = edge.second == triton::IfBlockDepKind::CrossCore;
+      const int dataLatency = cross ? 1 : 0;
+      const int capacity = cross ? crossCap : intraCap;
+      const int rounds = (dataLatency + antiLatency + capacity - 1) / capacity;
+      mu = std::max(mu, rounds);
+    }
+  }
+  model.mu = mu;
+  return model;
 }
 
 } // namespace mlir

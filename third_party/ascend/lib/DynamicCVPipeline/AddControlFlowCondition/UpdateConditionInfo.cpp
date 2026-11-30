@@ -474,78 +474,8 @@ int UpdateConditionInfoPass::assignBlockCounterSlots(ModuleOp module) {
   return UPDATE_CONDITION_INFO_SUCCESS;
 }
 
-// The depth of every block of the dependency graph, and the blocks every
-// block depends on.
-//
-// The blocks that have no producer open a dependency chain, they are on depth
-// one. The depth of a block is the depth of its deepest producer, plus one
-// when the edge that links them crosses the cores, plus zero when the edge
-// stays inside a core. The blocks of the same depth are on the same level.
-//
-// The ancestors of a block are the blocks it depends on, directly or through
-// other blocks. Two blocks that belong to the same dependency chain always
-// have a common ancestor, the blocks of two different chains never have one.
-// The preload conditions only compare a block with its descendants: the
-// counters of two unrelated chains do not advance together, comparing them
-// would compare the rounds of two different pipelines.
-static void computeBlockDepths(
-    const llvm::DenseMap<
-        scf::IfOp, llvm::SmallVector<std::pair<scf::IfOp, IfBlockDepKind>>>
-        &ifBlockDAG,
-    llvm::DenseMap<scf::IfOp, int> &depths,
-    llvm::DenseMap<scf::IfOp, llvm::DenseSet<scf::IfOp>> &ancestors) {
-  // Every block of the graph, and the number of its producers.
-  llvm::SmallVector<scf::IfOp> nodes;
-  llvm::DenseMap<scf::IfOp, int> inDegree;
-  auto addNode = [&](scf::IfOp node) {
-    if (!inDegree.count(node)) {
-      nodes.push_back(node);
-    }
-  };
-  for (auto &entry : ifBlockDAG) {
-    addNode(entry.first);
-    for (auto &edge : entry.second) {
-      addNode(edge.first);
-      inDegree[edge.first]++;
-    }
-  }
-
-  // The blocks that open a chain are on depth one. The others get their depth
-  // from their producers, the graph is walked in topological order.
-  llvm::SmallVector<scf::IfOp> ready;
-  for (scf::IfOp node : nodes) {
-    if (inDegree.lookup(node) == 0) {
-      depths[node] = 1;
-      ready.push_back(node);
-    }
-  }
-
-  while (!ready.empty()) {
-    scf::IfOp node = ready.pop_back_val();
-    auto it = ifBlockDAG.find(node);
-    if (it == ifBlockDAG.end()) {
-      continue;
-    }
-    for (auto &edge : it->second) {
-      int step = (edge.second == IfBlockDepKind::CrossCore) ? 1 : 0;
-      int candidate = depths.lookup(node) + step;
-      int &depth = depths[edge.first];
-      if (candidate > depth) {
-        depth = candidate;
-      }
-      // The consumer depends on the producer, and on everything the producer
-      // depends on.
-      llvm::DenseSet<scf::IfOp> &consumerAncestors = ancestors[edge.first];
-      consumerAncestors.insert(node);
-      for (scf::IfOp ancestor : ancestors.lookup(node)) {
-        consumerAncestors.insert(ancestor);
-      }
-      if (--inDegree[edge.first] == 0) {
-        ready.push_back(edge.first);
-      }
-    }
-  }
-}
+// computeBlockDepths is shared with the loop trip count pass, it lives in
+// AddControlFlowCondition/Utils.h together with computeLoopRoundModel.
 
 // Collect the computation blocks of the two cores, ordered by level.
 //

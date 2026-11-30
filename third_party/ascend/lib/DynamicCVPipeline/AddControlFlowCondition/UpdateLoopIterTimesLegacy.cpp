@@ -29,6 +29,7 @@
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition.h"
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition/OuterEventSchedule.h"
 #include "ascend/include/DynamicCVPipeline/AddControlFlowCondition/Utils.h"
+#include "ascend/include/DynamicCVPipeline/Common/BufferCountManager.h"
 #include "ascend/include/DynamicCVPipeline/Common/Utils.h"
 #include "bishengir/Dialect/Annotation/IR/Annotation.h"
 #include "bishengir/Dialect/HIVM/IR/HIVM.h"
@@ -1259,6 +1260,36 @@ int UpdateLoopIterTimesPassLegacy::UpdateForLoopIteration(
                                     maxRequiredBuffers, maxX, infoMap);
     if (ret != 0)
       return -1;
+
+    // Worst-case round model of this main loop, derived from the if-block DAG:
+    //   T = ceil(n * mu) + (chainDepth + 1 - mu)
+    // `mu` is the worst-case number of rounds per item (max cycle mean of the
+    // dependency edges) and `chainDepth` is the longest cross-core chain.
+    // `requiredBuffers / x` only approximates mu: it divides by the number of
+    // producer ops / intra buffers, which stays 1 even when the cross-core
+    // hand-off really needs two rounds per item.
+    if (!sameIdForOps.empty()) {
+      ModuleOp module = sameIdForOps.front()->getParentOfType<ModuleOp>();
+      BufferCountManager bcm(module);
+      LoopRoundModel model = computeLoopRoundModel(
+          info->ifBlockDAG, id,
+          bcm.getBufferCountByType(BufferCountManager::DepType::IntraCore),
+          bcm.getBufferCountByType(BufferCountManager::DepType::InterCore));
+      if (model.chainDepth > 0) {
+        // Loops that cross the cores get the DAG-derived bound; pure
+        // intra-core chains keep the historical readiness-based bound.
+        const int drain = std::max(1, model.chainDepth + 1 - model.mu);
+        const int addend = std::max(maxIfCount, drain);
+        LDBG("mainloop id " << id << ": mu=" << model.mu
+                            << ", chainDepth=" << model.chainDepth << ", factor "
+                            << maxRequiredBuffers << "/" << maxX << " -> "
+                            << model.mu << "/1, drain " << maxIfCount << " -> "
+                            << addend << ".");
+        maxRequiredBuffers = model.mu;
+        maxX = 1;
+        maxIfCount = addend;
+      }
+    }
 
     // A proven event schedule has one firing per sweep. Otherwise retain the
     // existing readiness-based iteration bound.

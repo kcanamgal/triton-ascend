@@ -132,5 +132,44 @@ scf::IfOp findIfOpContainingOp(Operation *op);
 // intra-core buffer count exceeds INTRA_CORE_BUFFER_COUNT_THRESHOLD.
 bool isFlowOptEnabled(const triton::ControlFlowConditionInfo *info);
 
+// Depth of every block of the if-block dependency graph: the blocks without a
+// producer open a chain and are on depth one, and only an edge that crosses the
+// cores advances the depth (the two blocks of one core see each other in the
+// same round). Also fills the ancestor sets.
+void computeBlockDepths(
+    const llvm::DenseMap<scf::IfOp, llvm::SmallVector<
+                             std::pair<scf::IfOp, triton::IfBlockDepKind>>>
+        &ifBlockDAG,
+    llvm::DenseMap<scf::IfOp, int> &depths,
+    llvm::DenseMap<scf::IfOp, llvm::DenseSet<scf::IfOp>> &ancestors);
+
+// Worst-case round model of one main loop, derived from the if-block DAG.
+//
+// Every dependency edge (producer -> consumer) forms a cycle: the consumer
+// waits for the producer (data latency `d`) and the producer waits for the
+// consumer to free the slot (anti-dependency latency `a`). All guards are read
+// at the head of the round, so
+//   * d = 1 when the edge crosses the cores (the consumer cannot observe the
+//     producer's store of the same round), d = 0 when it stays inside a core;
+//   * a = 1 always (the producer cannot observe the consumer's same-round
+//     store either).
+// With `c` slots on the edge the worst-case cycle mean is ceil((d + a) / c)
+// rounds per item, i.e. the loop retires one item every `mu` rounds, and the
+// tail of the chain costs `chainDepth` more rounds:
+//     T_worst = ceil(n * mu) + (chainDepth + 1 - mu).
+struct LoopRoundModel {
+  int mu = 1;          // rounds per item, worst case over legal schedules
+  int chainDepth = 0;  // longest data-latency path (cross-core hops)
+};
+
+// Round model of the main loop `mainLoopId` (every block when it is < 0).
+// `intraCapacity` / `crossCoreCapacity` are the slot counts of the intra-core
+// and the cross-core edges (ssbuffer.intra_buf_count / inter_core_buf_count).
+LoopRoundModel computeLoopRoundModel(
+    const llvm::DenseMap<scf::IfOp, llvm::SmallVector<
+                             std::pair<scf::IfOp, triton::IfBlockDepKind>>>
+        &ifBlockDAG,
+    int mainLoopId, int intraCapacity, int crossCoreCapacity);
+
 } // namespace mlir
 #endif // TRITON_ADAPTER_DYNAMIC_CV_PIPELINE_UTILS_H
