@@ -98,6 +98,11 @@ inline constexpr llvm::StringLiteral kFromMakeRange = "tt.from_make_range";
 inline constexpr llvm::StringLiteral kSubBlock = "ssbuffer.subBlock";
 inline constexpr llvm::StringLiteral kMergeSmallBlockFirstRunDone =
     "ssbuffer.merge_small_block_first_run_done";
+// Marks the zero-trip fallback comparison inserted by
+// ProcessLoopInvariantRead. The value is the ssbuffer.main_loop id, so the
+// legacy loop-extension can retarget it when it changes the upper bound.
+inline constexpr llvm::StringLiteral kLoopInvariantReadFallback =
+    "ssbuffer.loop_invariant_read_fallback";
 
 inline constexpr const char *ERRCODE_ATTR =
     "triton_ascend.dynamic_cv_pipeline.rc";

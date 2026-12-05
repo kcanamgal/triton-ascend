@@ -831,20 +831,46 @@ int UpdateLoopIterTimesPassLegacy::updateCntArgsAfterClone(
 scf::ForOp UpdateLoopIterTimesPassLegacy::extendForOpIterationCount(
     scf::ForOp oldForOp, int ifCount, int requiredBuffers, int x,
     IRMapping &mapper, SmallVector<scf::IfOp> &ifOpsInThisFor) {
-  OpBuilder builder(oldForOp);
-  Location loc = oldForOp.getLoc();
+  // The zero-trip fallback inserted by ProcessLoopInvariantRead compares the
+  // original bounds. The legacy scheme extends the loop upper bound, so the
+  // comparisons have to be retargeted to the extended bound: otherwise a
+  // zero-trip loop would consume the read wait before the loop and again on
+  // the first extended iteration.
+  SmallVector<arith::CmpIOp> fallbackCmps;
+  if (Attribute loopId = oldForOp->getAttr(CVPipeline::kMainLoop)) {
+    if (Block *block = oldForOp->getBlock()) {
+      for (Operation &op : *block) {
+        if (&op == oldForOp.getOperation())
+          break;
+        auto cmp = dyn_cast<arith::CmpIOp>(&op);
+        if (cmp &&
+            cmp->getAttr(CVPipeline::kLoopInvariantReadFallback) == loopId &&
+            cmp.getPredicate() == arith::CmpIPredicate::sge)
+          fallbackCmps.push_back(cmp);
+      }
+    }
+  }
 
-  // Part 1: Compute new loop upper bound
-  Value newUpperBound = computeNewLoopUpperBound(builder, loc, oldForOp,
-                                                 ifCount, requiredBuffers, x);
+  // Keep the extended-bound computation in front of the fallback so the new
+  // value dominates the comparisons.
+  OpBuilder upperBuilder(oldForOp);
+  if (!fallbackCmps.empty())
+    upperBuilder.setInsertionPoint(fallbackCmps.front());
+  Value newUpperBound = computeNewLoopUpperBound(
+      upperBuilder, oldForOp.getLoc(), oldForOp, ifCount, requiredBuffers, x);
   if (!newUpperBound) {
     LDBG("computeNewLoopUpperBound failed!");
     return nullptr;
   }
+  for (arith::CmpIOp cmp : fallbackCmps)
+    cmp.getRhsMutable().assign(newUpperBound);
 
-  // Part 2: Clone for loop with new upper bound
-  scf::ForOp newForOp = cloneForOpWithNewUpperBound(builder, loc, oldForOp,
-                                                    newUpperBound, mapper);
+  // The new loop itself stays in front of the old loop, i.e. after the
+  // fallback.
+  OpBuilder builder(oldForOp);
+  scf::ForOp newForOp = cloneForOpWithNewUpperBound(builder, oldForOp.getLoc(),
+                                                    oldForOp, newUpperBound,
+                                                    mapper);
   if (!newForOp) {
     LDBG("cloneForOpWithNewUpperBound failed!");
     return nullptr;

@@ -28,6 +28,7 @@
 #include "ascend/include/DynamicCVPipeline/SplitDataflow/InterCoreTransferAndSync.h"
 #include "ascend/include/DynamicCVPipeline/SplitDataflow/MarkMainLoop.h"
 #include "ascend/include/DynamicCVPipeline/SplitDataflow/PreserveControlAttrsCanonicalize.h"
+#include "ascend/include/DynamicCVPipeline/SplitDataflow/ProcessLoopInvariantRead.h"
 #include "ascend/include/DynamicCVPipeline/SplitDataflow/RefineArgsBlockId.h"
 #include "ascend/include/DynamicCVPipeline/SplitDataflow/SeparateCVScope.h"
 #include "ascend/include/DynamicCVPipeline/SplitDataflowPass.h"
@@ -80,6 +81,14 @@ void SplitDataflowPass::runOnOperation() {
 
   // Step 7: Refine block id for iteration variables in main loops
   pm.addPass(createRefineArgsBlockIdPass());
+
+  // Step 8: Sink loop-invariant Vector->Cube read waits to their first in-loop
+  // consumer. This runs before AddControlFlowCondition rewrites the main
+  // scf.for into an scf.while: the first-execution guard uses the induction
+  // variable and is later rewritten to the block counter inside the same
+  // ssbuffer.if, while the zero-trip fallback uses the loop bounds so it stays
+  // equivalent to the negated while entry condition.
+  pm.addPass(createProcessLoopInvariantReadPass());
 
   if (failed(runPipeline(pm, module))) {
     if (!CVPipeline::hasFallbackAttr(module)) {

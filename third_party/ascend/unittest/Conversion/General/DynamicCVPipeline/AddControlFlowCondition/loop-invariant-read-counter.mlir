@@ -1,17 +1,21 @@
 // RUN: triton-opt --add-control-flow-condition %s | FileCheck %s
 
-// A VECTOR -> CUBE publication whose producer (sync_block_set) and matching
-// read wait are both outside the main loops, while the matmul consumer is
-// inside the cube loop. ProcessLoopInvariantRead runs as Step8 of
-// AddControlFlowCondition and sinks the wait in front of the matmul, guarded
-// by the first execution of the ssbuffer block, with a zero-trip fallback.
+// ProcessLoopInvariantRead is a SplitDataflow sub-pass that sinks the
+// loop-invariant Vector->CUBE read wait to its consumer before the control flow
+// conditions are built. This input is the for-stage shape it produces: the
+// zero-trip fallback compares the loop bounds and the first-execution guard
+// compares the induction variable with the lower bound. AddControlFlowCondition
+// must keep the fallback valid and rewrite the guard to the loop-carried block
+// counter when it turns the for loop into an scf.while.
 
 // CHECK-LABEL: func.func @process_loop_invariant_read
-// The zero-trip fallback: negated loop entry condition + wait before the loop.
-// CHECK: arith.xori
+// The zero-trip fallback keeps comparing the loop bounds.
+// CHECK: arith.cmpi sge,
 // CHECK-NEXT: scf.if
 // CHECK-NEXT: hivm.hir.sync_block_wait{{.*}}[<CUBE>, <PIPE_MTE3>, <PIPE_MTE1>] flag = 0
-// The first-execution mask in front of the consumer.
+// The first-execution guard now compares the loop-carried block counter, not
+// the induction variable.
+// CHECK: scf.while
 // CHECK: arith.cmpi eq,
 // CHECK-NEXT: scf.if
 // CHECK-NEXT: hivm.hir.sync_block_wait{{.*}}[<CUBE>, <PIPE_MTE3>, <PIPE_MTE1>] flag = 0
@@ -102,15 +106,22 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inte
       %mem = memref.memory_space_cast %alloc : memref<128xf32, #hivm.address_space<ub>> to memref<128xf32>
       // Loop-invariant read wait at the cube block head, followed by the q
       // receive chain that the in-loop matmul consumes.
-      hivm.hir.sync_block_wait {ssbuffer.block_id = 4 : i32, ssbuffer.transfer_id = 2 : i32}[<CUBE>, <PIPE_MTE3>, <PIPE_MTE1>] flag = 0
       %q_cl = hivm.hir.convert_layout %cbuf_c2 output_shape [128, 64] {srcLayout = #hivm.data_layout<nZ>, dstLayout = #hivm.data_layout<ND>, ssbuffer.block_id = 4 : i32, ssbuffer.transfer_id = 2 : i32} : (memref<8x4x16x16xf16, #hivm.address_space<cbuf>>) -> memref<128x64xf16, #hivm.address_space<cbuf>>
       %q_ms = memref.memory_space_cast %q_cl {ssbuffer.block_id = 4 : i32} : memref<128x64xf16, #hivm.address_space<cbuf>> to memref<128x64xf16>
       %q = bufferization.to_tensor %q_ms restrict writable {ssbuffer.block_id = 4 : i32} : memref<128x64xf16> to tensor<128x64xf16>
+      %loop_empty = arith.cmpi sge, %c0_i32, %c16_i32 {ssbuffer.block_id = 4 : i32, ssbuffer.core_type = "CUBE", ssbuffer.loop_invariant_read_fallback = 0 : i64} : i32
+      scf.if %loop_empty {
+        hivm.hir.sync_block_wait {ssbuffer.block_id = 4 : i32, ssbuffer.transfer_id = 2 : i32}[<CUBE>, <PIPE_MTE3>, <PIPE_MTE1>] flag = 0
+      } {ssbuffer.block_id = 4 : i32, ssbuffer.core_type = "CUBE"}
       scf.for %iv = %c0_i32 to %c16_i32 step %c1_i32 : i32 {
         %tp = tensor.empty() {ssbuffer.block_id = 4 : i32} : tensor<128xf32>
         hivm.hir.copy ins(%tp : tensor<128xf32>) outs(%mem : memref<128xf32>) {ssbuffer.block_id = 4 : i32, ssbuffer.intraDeps = [20 : i32, 1 : i32]}
         %qk = tensor.empty() {ssbuffer.block_id = 4 : i32} : tensor<64x64xf16>
         %qacc = tensor.empty() {ssbuffer.block_id = 4 : i32} : tensor<128x64xf32>
+        %is_first = arith.cmpi eq, %iv, %c0_i32 {ssbuffer.block_id = 4 : i32, ssbuffer.core_type = "CUBE"} : i32
+        scf.if %is_first {
+          hivm.hir.sync_block_wait {ssbuffer.block_id = 4 : i32, ssbuffer.transfer_id = 2 : i32}[<CUBE>, <PIPE_MTE3>, <PIPE_MTE1>] flag = 0
+        } {ssbuffer.block_id = 4 : i32, ssbuffer.core_type = "CUBE"}
         %qmm = linalg.matmul {ssbuffer.block_id = 4 : i32} ins(%q, %qk : tensor<128x64xf16>, tensor<64x64xf16>) outs(%qacc : tensor<128x64xf32>) -> tensor<128x64xf32>
         %tc = tensor.empty() {ssbuffer.block_id = 5 : i32} : tensor<128xf32>
         hivm.hir.copy ins(%tc : tensor<128xf32>) outs(%mem : memref<128xf32>) {ssbuffer.block_id = 5 : i32, ssbuffer.intraDeps = [20 : i32, 0 : i32]}

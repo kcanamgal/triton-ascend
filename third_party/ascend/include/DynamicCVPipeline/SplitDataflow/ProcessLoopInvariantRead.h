@@ -31,18 +31,31 @@ namespace mlir::triton {
 /// Sink a loop-invariant VECTOR -> CUBE read wait from the cube block head to
 /// the first consumer inside the main loop.
 ///
-/// Pattern: a VECTOR producer (its cbuf copy and `sync_block_set`) lives
-/// outside the main loop, the matching `sync_block_wait` also lives outside the
-/// loop (block head), and the consumer (the first op that actually reads the
-/// received value) lives inside the loop. The wait is only moved when every
-/// step of the receive chain has exactly one user; otherwise the insertion
-/// point is ambiguous and the wait is left in place. The single producer token
-/// must still be consumed exactly once, so the wait is re-emitted twice:
-///   - a zero-trip fallback before the loop, guarded by the negated loop-entry
-///     condition;
+/// This pass runs at the end of SplitDataflow, i.e. before the main loop is
+/// rewritten into an scf.while by AddControlFlowCondition. Only an scf.for main
+/// loop is handled here: the main loop still carries the induction variable and
+/// the original bounds, so the two guards can be built from them.
+///
+/// Pattern: a `sync_block_wait` sits outside the cube main loop (block head),
+/// its receive chain (wait -> convert_layout -> memory_space_cast -> to_tensor)
+/// shares the same `ssbuffer.transfer_id`, and the consumer (the first op that
+/// actually reads the received value) lives inside the loop. The vector side is
+/// not consulted. The wait is only moved when every step of the receive chain
+/// has exactly one user; otherwise the insertion point is ambiguous and the
+/// wait is left in place. The single producer token must still be consumed
+/// exactly once, so the wait is re-emitted twice:
+///   - a zero-trip fallback before the loop, guarded by
+///     `lowerBound >= upperBound`. The counters that drive the scf.while built
+///     by AddControlFlowCondition are initialised from `lowerBound`, so this
+///     negated entry condition stays equivalent to "the while body never
+///     runs". The comparison is marked so the legacy loop-extension can
+///     retarget it to the extended upper bound;
 ///   - the real wait in front of the consumer, guarded by
-///     `blockCounter == blockCounterInit`, i.e. the first execution of the
-///     consuming ssbuffer block.
+///     `inductionVar == lowerBound`, i.e. the first execution of the consuming
+///     block. The guard carries the consumer's `ssbuffer.block_id`, so
+///     CreateIfOps puts it into the consumer's ssbuffer.if and
+///     UpdateLoopIterTimes rewrites the induction variable to the
+///     loop-carried block counter before the for loop becomes an scf.while.
 std::unique_ptr<OperationPass<ModuleOp>> createProcessLoopInvariantReadPass();
 
 } // namespace mlir::triton
