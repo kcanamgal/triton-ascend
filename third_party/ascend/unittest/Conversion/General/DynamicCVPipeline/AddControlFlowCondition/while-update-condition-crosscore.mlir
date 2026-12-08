@@ -20,9 +20,9 @@
 
 // CHECK: ^bb0
 
-// All the counter loads of the loop are gathered at the beginning of the do
-// region, in front of the compute blocks that read them. A counter is read
-// once per iteration, the blocks that need it share the value.
+// The counter loads of the loop are placed in front of the first condition
+// that needs them, in the do region. A counter is read once per iteration,
+// the blocks that need it share the value.
 // Vector if=5: consumes a cube block (c_cube - c_vec > 0) and produces to
 // another cube block (c_vec - c_cube < 1); both and-ed with the while counter.
 // CHECK: %[[LD_C5:.*]] = memref.load %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
@@ -74,10 +74,6 @@
 // CHECK: annotation.mark %[[LD_V1]] {memref_ext.volatile}
 // CHECK: %[[LD_OWN1:.*]] = memref.load %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
 // CHECK: annotation.mark %[[LD_OWN1]] {memref_ext.volatile}
-// CHECK: %[[LD_V6C0:.*]] = memref.load %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
-// CHECK: annotation.mark %[[LD_V6C0]] {memref_ext.volatile}
-// CHECK: %[[LD_V6C1:.*]] = memref.load %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
-// CHECK: annotation.mark %[[LD_V6C1]] {memref_ext.volatile}
 // CHECK: %[[DIFF0:.*]] = arith.subi %[[LD_OWN0]], %[[LD_V0]] : i32
 // CHECK: %[[SLT0:.*]] = arith.cmpi slt, %[[DIFF0]], %{{.*}} : i32
 // CHECK: %[[DIFF1:.*]] = arith.subi %[[LD_OWN0]], %[[LD_V1]] : i32
@@ -94,6 +90,14 @@
 // CHECK: %[[ADD0:.*]] = arith.addi %[[LD_OWN0]], %{{.*}} : i32
 // CHECK: memref.store %[[ADD0]], %[[MEM_OWN0]][] : memref<i32, #hivm.address_space<ssbuf>>
 // CHECK: } {{.*}}ssbuffer.if = 0
+
+// Cube if=1: the counters of the vector block 6 are first needed by this
+// block, the loads are placed in front of its condition.
+// CHECK: %[[LD_V6C0:.*]] = memref.load %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
+// CHECK: annotation.mark %[[LD_V6C0]] {memref_ext.volatile}
+// CHECK: %[[LD_V6C1:.*]] = memref.load %{{.*}}[] : memref<i32, #hivm.address_space<ssbuf>>
+// CHECK: annotation.mark %[[LD_V6C1]] {memref_ext.volatile}
+// CHECK: %[[PD6:.*]] = arith.subi %[[LD_OWN1]], %[[LD_V6C0]] : i32
 
 // CHECK: scf.yield
 

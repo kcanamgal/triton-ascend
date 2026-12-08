@@ -189,7 +189,7 @@ private:
                         Operation *loopOp, size_t &usedCounterNum,
                         DenseMap<Value, VarUpdateType> &varUpdateTypes);
 
-  int setCrossCoreCondition(scf::IfOp ifOp, Operation *loopOp,
+  int setCrossCoreCondition(scf::IfOp ifOp,
                             SmallVector<SmallVector<Value>> ssbufferPtrs,
                             Value &crossCoreCond, Value &preloadCond);
 
@@ -262,12 +262,11 @@ private:
   // and the cube side alignment condition.
   // The counters that are read by the conditions are collected in
   // `loadedCounters`, the update of the counter of the block reuses them.
-  Value
-  addCrossCoreBlockConditions(OpBuilder &builder, Location loc, scf::IfOp ifOp,
-                              bool isAIC, Value zeroConst,
-                              DenseMap<int, Value> &vectorSSBufferMemrefs,
-                              SmallVector<SmallVector<Value>> ssbufferPtrs,
-                              DenseMap<Value, Value> &loadedCounters);
+  Value addCrossCoreBlockConditions(
+      OpBuilder &builder, Location loc, scf::IfOp ifOp, bool isAIC,
+      Value zeroConst, DenseMap<int, Value> &vectorSSBufferMemrefs,
+      SmallVector<SmallVector<Value>> ssbufferPtrs,
+      DenseMap<Value, Value> &loadedCounters);
 
   // Read the counter held by `memref`. The load is placed at the beginning of
   // the main loop body, so that all the counter reads of a loop iteration are
@@ -275,11 +274,6 @@ private:
   // already loaded.
   Value loadCounter(OpBuilder &builder, Location loc, Value memref,
                     DenseMap<Value, Value> &loadedCounters);
-
-  // Body of the main loop: the counter loads are placed at its beginning.
-  // The body of an scf.for becomes the do region of the scf.while the main
-  // loop is turned into.
-  Block *getMainLoopBody(Operation *loopOp);
 
   // Bump the counter owned by `ifOp` in the then block. The value that the
   // conditions loaded is reused, the counter has a single writer.
@@ -306,10 +300,13 @@ private:
   llvm::DenseMap<Operation *, DenseMap<int, Value>> vectorSSBufferMemrefCache;
   // sub_block_idx * VECTOR_SSBUF_OFFSET of every vector scope.
   llvm::DenseMap<Operation *, Value> vectorSubBlockOffsetCache;
-  // Body of the main loop the counter loads are placed in, and the last of
-  // the loads already created. They are reset for every main loop.
-  Block *counterLoadBlock = nullptr;
-  Operation *counterLoadTail = nullptr;
+  // Head of the counter loads gathered in front of the condition of the
+  // current ssbuffer.if: the if op itself, null outside of the condition
+  // build. `conditionLoadTail` is the last gathered load, a new load is
+  // placed right after it so that the loads stay in one block in front of the
+  // condition arithmetic.
+  Operation *conditionLoadAnchor = nullptr;
+  Operation *conditionLoadTail = nullptr;
   // Values of the counters already loaded in the current main loop, indexed by
   // the address they were read from. The blocks of a loop share them, so that
   // a counter is read once per iteration. It is reset for every main loop.

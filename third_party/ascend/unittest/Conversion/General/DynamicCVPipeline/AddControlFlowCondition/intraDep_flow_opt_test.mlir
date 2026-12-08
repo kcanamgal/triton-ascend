@@ -52,17 +52,15 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inte
       annotation.mark %alloc_6 {effects = ["write", "read"], hivm.tightly_coupled_buffer = #hivm.tightly_coupled_buffer<2>, ssbuffer.block_id = 9 : i32, ssbuffer.transfer_id = 2 : i32} : memref<128x128xf32, #hivm.address_space<ub>>
       %30:2 = scf.for %arg16 = %c0_i32 to %c8192_i32 step %c128_i32 iter_args(%arg17 = %c0_i32, %arg18 = %c0_i32) -> (i32, i32)  : i32 {
 
-        // The counter loads of the loop are gathered at the beginning of the
-        // body of the main loop, in front of the blocks that read them. A
-        // counter is read once per iteration, the blocks share the value.
+        // The counter loads of the loop are placed in front of the first
+        // condition that needs them: the blocks that come later and need the
+        // same counter reuse the loaded value. A counter is read once per
+        // iteration.
         // CHECK:       %[[CB0V:.+]] = memref.load
         // CHECK:       %[[V4:.+]] = memref.load
         // The counter of the vector block 6 is read by the preload condition
-        // of the vector block 4, the counter of the vector block 5 by its own
-        // preload condition, the counter of the cube block 1 is read last.
+        // of the vector block 4.
         // CHECK:       %[[V6:.+]] = memref.load
-        // CHECK:       %[[V5:.+]] = memref.load
-        // CHECK:       %[[CB1:.+]] = memref.load
         // The preload condition of the vector block 4: the blocks 4 and 5 are
         // on the first level of the vector core, the block 6 is on the second
         // one. The block 4 may not run more than 2 rounds ahead of the block 6
@@ -78,6 +76,10 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inte
         // CHECK:       } {hivm.matmul_limited_in_cube, ssbuffer.if = 4 : i32}
     // Vector block 5 produces a group of two buffers consumed by cube block 1.
     // The producer side condition is (c_v5 - c_cube1) < buffer_number.
+    // The counters of the vector block 5 and of the cube block 1 are first
+    // needed here.
+    // CHECK:       %[[V5:.+]] = memref.load
+    // CHECK:       %[[CB1:.+]] = memref.load
     // CHECK:       %[[VD:.+]] = arith.subi %[[V5]], %[[CB1]]
     // CHECK:       arith.constant 2 : i32
     // CHECK:       arith.cmpi slt, %[[VD]], %{{.+}} : i32
@@ -108,10 +110,6 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inte
     // CHECK:       %[[V4C0:.+]] = memref.load
     // CHECK:       %[[V4C1:.+]] = memref.load
     // CHECK:       %[[CB1C:.+]] = memref.load
-    // CHECK:       %[[V6C0:.+]] = memref.load
-    // CHECK:       %[[V6C1:.+]] = memref.load
-    // CHECK:       %[[V5C0:.+]] = memref.load
-    // CHECK:       %[[V5C1:.+]] = memref.load
     // CHECK:       %[[PD0:.+]] = arith.subi %[[CB0]], %[[V4C0]]
     // CHECK:       arith.cmpi slt, %[[PD0]]
     // CHECK:       %[[PD1:.+]] = arith.subi %[[CB0]], %[[V4C1]]
@@ -162,6 +160,11 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inte
         // CHECK:       } {hivm.matmul_limited_in_cube, ssbuffer.if = 0 : i32}
     // Cube block 1 produces a group consumed by vector block 6 and consumes a
     // group produced by vector block 5.
+    // The counters of the vector blocks 6 and 5 are first needed here.
+    // CHECK:       %[[V6C0:.+]] = memref.load
+    // CHECK:       %[[V6C1:.+]] = memref.load
+    // CHECK:       %[[V5C0:.+]] = memref.load
+    // CHECK:       %[[V5C1:.+]] = memref.load
     // CHECK:       %[[PD2:.+]] = arith.subi %[[CB1C]], %[[V6C0]]
     // CHECK:       arith.cmpi slt, %[[PD2]]
     // CHECK:       %[[PD3:.+]] = arith.subi %[[CB1C]], %[[V6C1]]

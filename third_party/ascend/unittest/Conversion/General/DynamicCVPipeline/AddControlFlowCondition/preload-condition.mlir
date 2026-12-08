@@ -56,9 +56,10 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inte
       annotation.mark %alloc_6 {effects = ["write", "read"], hivm.tightly_coupled_buffer = #hivm.tightly_coupled_buffer<2>, ssbuffer.block_id = 9 : i32, ssbuffer.transfer_id = 2 : i32} : memref<128x128xf32, #hivm.address_space<ub>>
       %30:2 = scf.for %arg16 = %c0_i32 to %c8192_i32 step %c128_i32 iter_args(%arg17 = %c0_i32, %arg18 = %c0_i32) -> (i32, i32)  : i32 {
 
-        // The counter loads of the loop are gathered at the beginning of the
-        // body of the main loop, in front of the blocks that read them. A
-        // counter is read once per iteration, the blocks share the value.
+        // The counter loads of the loop are placed in front of the first
+        // condition that needs them: the blocks that come later and need the
+        // same counter reuse the loaded value. A counter is read once per
+        // iteration.
         // The vector block 5 has no cross-core dependency, it has no counter,
         // its counter is never loaded.
         // CHECK:       %[[CB0V:.+]] = memref.load
@@ -108,8 +109,6 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inte
     // CHECK:       %[[V4C0:.+]] = memref.load
     // CHECK:       %[[V4C1:.+]] = memref.load
     // CHECK:       %[[CB1C:.+]] = memref.load
-    // CHECK:       %[[V6C0:.+]] = memref.load
-    // CHECK:       %[[V6C1:.+]] = memref.load
     // CHECK:       %[[PD0:.+]] = arith.subi %[[CB0]], %[[V4C0]]
     // CHECK:       arith.cmpi slt, %[[PD0]]
     // CHECK:       %[[PD1:.+]] = arith.subi %[[CB0]], %[[V4C1]]
@@ -152,6 +151,10 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inte
         hivm.hir.fixpipe {dma_mode = #hivm.dma_mode<nz2nd>, ssbuffer.block_id = 0 : i32, ssbuffer.transfer_id = 1 : i32, ssbuffer.crossCoreDeps = [0 : i32, 1 : i32]} ins(%30 : tensor<128x128xf32>) outs(%dup_tcb_5 : memref<128x128xf32, #hivm.address_space<ub>>)
         // CHECK:       } {hivm.matmul_limited_in_cube, ssbuffer.if = 0 : i32}
     // Cube block 1 produces a group consumed by vector block 6.
+    // The counters of the vector block 6 are first needed by this block, the
+    // load is placed in front of its condition.
+    // CHECK:       %[[V6C0:.+]] = memref.load
+    // CHECK:       %[[V6C1:.+]] = memref.load
     // CHECK:       %[[PD2:.+]] = arith.subi %[[CB1C]], %[[V6C0]]
     // CHECK:       arith.cmpi slt, %[[PD2]]
     // CHECK:       %[[PD3:.+]] = arith.subi %[[CB1C]], %[[V6C1]]

@@ -28,9 +28,10 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inte
       %30:2 = scf.for %arg16 = %c0_i32 to %c8192_i32 step %c128_i32 iter_args(%arg17 = %c0_i32, %arg18 = %c0_i32) -> (i32, i32)  : i32 {
         // Vector block 5 consumes the groups produced by cube block 0 and cube
         // block 2, and produces the group consumed by cube block 1.
-        // The counter loads of the loop are gathered at the beginning of the
-        // body of the main loop, in front of the blocks that read them. A
-        // counter is read once per iteration, the blocks share the value.
+        // The counter loads of the loop are placed in front of the first
+        // condition that needs them: the blocks that come later and need the
+        // same counter reuse the loaded value. A counter is read once per
+        // iteration.
         // CHECK:       %[[C0:.+]] = memref.load
         // CHECK:       %[[V5:.+]] = memref.load
         // CHECK:       %[[C2:.+]] = memref.load
@@ -108,12 +109,9 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inte
         // CHECK:       %[[V5C0:.+]] = memref.load
         // CHECK:       %[[V5C1:.+]] = memref.load
         // The counter of the cube block 1 is read by the preload condition of
-        // the cube block 0, the counter of the cube block 2 by its own
-        // preload condition.
+        // the cube block 0, the counter of the cube block 2 by the condition
+        // of the block 2 itself.
         // CHECK:       %[[CB1:.+]] = memref.load
-        // CHECK:       %[[CB2:.+]] = memref.load
-        // CHECK:       %[[V6C0:.+]] = memref.load
-        // CHECK:       %[[V6C1:.+]] = memref.load
         // CHECK:       %[[P0:.+]] = arith.subi %[[CB0]], %[[V5C0]]
         // CHECK:       arith.cmpi slt, %[[P0]]
         // CHECK:       %[[P1:.+]] = arith.subi %[[CB0]], %[[V5C1]]
@@ -141,6 +139,8 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inte
         // CHECK:       } {hivm.matmul_limited_in_cube, ssbuffer.if = 0 : i32}
 
         // Cube block 2 produces the group consumed by vector block 5.
+        // The counter of the block 2 is first needed here.
+        // CHECK:       %[[CB2:.+]] = memref.load
         // CHECK:       %[[P2:.+]] = arith.subi %[[CB2]], %[[V5C0]]
         // CHECK:       arith.cmpi slt, %[[P2]]
         // CHECK:       %[[P3:.+]] = arith.subi %[[CB2]], %[[V5C1]]
@@ -164,6 +164,9 @@ module attributes {hacc.target = #hacc.target<"Ascend950PR_9579">, ssbuffer.inte
         // This block contain an input and a output
         // Cube block 1 produces the group consumed by vector block 6 and
         // consumes the group produced by vector block 5.
+        // The counters of the vector block 6 are first needed here.
+        // CHECK:       %[[V6C0:.+]] = memref.load
+        // CHECK:       %[[V6C1:.+]] = memref.load
         // CHECK:       %[[P4:.+]] = arith.subi %[[CB1]], %[[V6C0]]
         // CHECK:       arith.cmpi slt, %[[P4]]
         // CHECK:       %[[P5:.+]] = arith.subi %[[CB1]], %[[V6C1]]

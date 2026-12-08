@@ -1530,29 +1530,16 @@ Value UpdateConditionInfoPass::addCrossCoreBlockConditions(
   return conditions;
 }
 
-// Body of the main loop: the counter loads are placed at its beginning.
-// The body of an scf.for becomes the do region of the scf.while the main
-// loop is turned into, the order of its operations is kept.
-Block *UpdateConditionInfoPass::getMainLoopBody(Operation *loopOp) {
-  if (auto forOp = dyn_cast<scf::ForOp>(loopOp)) {
-    return forOp.getBody();
-  }
-  if (auto whileOp = dyn_cast<scf::WhileOp>(loopOp)) {
-    return whileOp.getAfterBody();
-  }
-  return nullptr;
-}
-
 // Read the counter held by `memref`.
 //
-// The load is not placed where the condition using it is built, but at the
-// beginning of the body of the main loop: every counter read of a loop
-// iteration is gathered there, in front of the compute blocks that use them.
-// The loads stay inside the loop, so every iteration reads the counters
-// again.
+// Inside the condition build (`conditionLoadAnchor` is set) the load is
+// gathered in front of the condition of the current if op: a condition that
+// does not read the counter does not trigger a load. The loaded value is
+// cached in `loadedCounters`, so the later conditions of the loop reuse it
+// after it was read once.
 //
 // `loadedCounters` maps the counter address to the value that was loaded
-// from it, a counter is only read once for the conditions of a block.
+// from it.
 Value UpdateConditionInfoPass::loadCounter(
     OpBuilder &builder, Location loc, Value memref,
     DenseMap<Value, Value> &loadedCounters) {
@@ -1562,12 +1549,14 @@ Value UpdateConditionInfoPass::loadCounter(
   }
 
   OpBuilder loadBuilder(builder.getContext());
-  if (counterLoadTail) {
-    loadBuilder.setInsertionPointAfter(counterLoadTail);
-  } else if (counterLoadBlock) {
-    loadBuilder.setInsertionPointToStart(counterLoadBlock);
+  if (conditionLoadAnchor) {
+    // Keep the loads of the condition next to each other, in front of the
+    // condition arithmetic.
+    if (conditionLoadTail)
+      loadBuilder.setInsertionPointAfter(conditionLoadTail);
+    else
+      loadBuilder.setInsertionPoint(conditionLoadAnchor);
   } else {
-    // No main loop body known, keep the load where it was asked for.
     loadBuilder.setInsertionPoint(builder.getInsertionBlock(),
                                   builder.getInsertionPoint());
   }
@@ -1575,7 +1564,8 @@ Value UpdateConditionInfoPass::loadCounter(
   auto loadOp = loadBuilder.create<memref::LoadOp>(loc, memref, ValueRange{});
   auto markOp = loadBuilder.create<annotation::MarkOp>(loc, loadOp);
   markOp->setAttr(kMemrefExtVolatile, loadBuilder.getUnitAttr());
-  counterLoadTail = markOp;
+  if (conditionLoadAnchor)
+    conditionLoadTail = markOp;
   loadedCounters[memref] = loadOp.getResult();
   return loadOp.getResult();
 }
@@ -1614,35 +1604,22 @@ void UpdateConditionInfoPass::updateBlockCounterVars(
 
   // The counter has a single writer: the block that owns it. Nobody writes it
   // between the load of the conditions and this update, so the value the
-  // conditions loaded is still the current one and the counter does not have
-  // to be loaded again.
-  Value currentValue = nullptr;
-  auto loadedIt = loadedCounters.find(counterMemref);
-  if (loadedIt != loadedCounters.end()) {
-    currentValue = loadedIt->second;
-  } else {
-    // The conditions of this block did not read its counter, load it.
-    currentValue = loadCounter(builder, loc, counterMemref, loadedCounters);
-  }
+  // conditions loaded is still the current one and it is reused. When the
+  // conditions of this block did not read the counter, the load is placed
+  // here, in front of the update.
+  Value currentValue = loadCounter(builder, loc, counterMemref, loadedCounters);
   Value newValue = builder.create<arith::AddIOp>(loc, currentValue, oneConst);
   builder.create<memref::StoreOp>(loc, newValue, counterMemref, ValueRange{});
 }
 
 // Set the crossCore condition of `ifOp` and bump its own counter.
 int UpdateConditionInfoPass::setCrossCoreCondition(
-    scf::IfOp ifOp, Operation *loopOp,
-    SmallVector<SmallVector<Value>> ssbufferPtrs, Value &crossCoreCond,
-    Value &preloadCond) {
+    scf::IfOp ifOp, SmallVector<SmallVector<Value>> ssbufferPtrs,
+    Value &crossCoreCond, Value &preloadCond) {
   OpBuilder builder(ifOp);
   Location loc = ifOp.getLoc();
   crossCoreCond = nullptr;
   preloadCond = nullptr;
-
-  // The counter loads are gathered at the beginning of the body of the main
-  // loop, in front of the compute blocks that read them.
-  if (!counterLoadBlock) {
-    counterLoadBlock = getMainLoopBody(loopOp);
-  }
 
   // Only the blocks taking part in a cross-core dependency own a counter.
   if (!info->blockCounterSlots.count(ifOp)) {
@@ -1715,6 +1692,10 @@ int UpdateConditionInfoPass::setCrossCoreCondition(
   // counter of this block reuses the value that was loaded here. The cache is
   // shared by all the blocks of the loop: a counter is read once per
   // iteration, every block that needs it reuses that value.
+  // The loads needed by the conditions of this block are gathered in front of
+  // its condition, the conditions that do not need a counter do not load it.
+  conditionLoadAnchor = ifOp;
+  conditionLoadTail = nullptr;
   crossCoreCond = addCrossCoreBlockConditions(builder, loc, ifOp, isAIC,
                                               zeroConst, vectorSSBufferMemrefs,
                                               ssbufferPtrs, loadedCounters);
@@ -1725,6 +1706,8 @@ int UpdateConditionInfoPass::setCrossCoreCondition(
   preloadCond =
       addPreloadConditions(builder, loc, ifOp, isAIC, vectorSSBufferMemrefs,
                            ssbufferPtrs, loadedCounters);
+  conditionLoadAnchor = nullptr;
+  conditionLoadTail = nullptr;
 
   // ========== Part 3: Update the own counter ==========
   updateBlockCounterVars(builder, loc, ifOp, isAIC, oneConst,
@@ -2777,13 +2760,9 @@ int UpdateConditionInfoPass::updateIfConds(
   for (Operation *loopOp : mainLoopOps) {
     controlVarToLatestValue.clear();
 
-    // The counter loads of this loop are gathered at the beginning of its
-    // body. The main loop is an scf.for here, it is turned into an scf.while
-    // later on, keeping the order of the body.
-    counterLoadBlock = getMainLoopBody(loopOp);
-    counterLoadTail = nullptr;
     // The counters read by the blocks of this loop are read once, the blocks
-    // share the values.
+    // share the values. Every load is placed in front of the first condition
+    // of the loop that needs it.
     loadedCounters.clear();
 
     // Step1: Get intraCoreBuffers from pre-collected map
@@ -2843,7 +2822,7 @@ int UpdateConditionInfoPass::updateIfConds(
       // Step3:Set the crossCore condition
       Value crossCoreCond;
       Value preloadCond;
-      if (setCrossCoreCondition(ifOp, loopOp, ssbufferPtrs, crossCoreCond,
+      if (setCrossCoreCondition(ifOp, ssbufferPtrs, crossCoreCond,
                                 preloadCond) != 0) {
         LDBG("setCrossCoreCondition failed! ifOp=" << ifOp << ", loopOp="
                                                    << *loopOp << "\n");
