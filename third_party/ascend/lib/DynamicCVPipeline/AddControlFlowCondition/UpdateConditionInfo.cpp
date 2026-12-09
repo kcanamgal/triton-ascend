@@ -1454,7 +1454,28 @@ Value UpdateConditionInfoPass::addCrossCoreBlockConditions(
     return nullptr;
   }
 
-  // Every counter is read once, the loaded value is shared by all conditions.
+  // A counter owned by the other core is read fresh for every if condition:
+  // the other core may have advanced since the previous block was built. The
+  // fresh value is shared by the conditions of the same if. A counter owned
+  // by the running core keeps using the loop wide cache: it is only written
+  // by the blocks of this core.
+  DenseMap<Value, Value> freshRemoteCounters;
+  auto loadConditionCounter = [&](Value memref, scf::IfOp block) -> Value {
+    auto slotIt = info->blockCounterSlots.find(block);
+    bool isLocal = true;
+    if (slotIt != info->blockCounterSlots.end())
+      isLocal = (slotIt->second.isVector != isAIC);
+    if (isLocal)
+      return loadCounter(builder, loc, memref, loadedCounters);
+
+    auto it = freshRemoteCounters.find(memref);
+    if (it != freshRemoteCounters.end())
+      return it->second;
+    Value loaded = loadCounterFresh(builder, loc, memref);
+    freshRemoteCounters[memref] = loaded;
+    return loaded;
+  };
+
   for (const CrossCoreBlockEdge &edge : edgesIt->second) {
     bool currentIsProducer = (edge.producer == ifOp);
     scf::IfOp producer = edge.producer;
@@ -1498,10 +1519,8 @@ Value UpdateConditionInfoPass::addCrossCoreBlockConditions(
     }
 
     for (const auto &pair : pairs) {
-      Value producerValue =
-          loadCounter(builder, loc, pair.first, loadedCounters);
-      Value consumerValue =
-          loadCounter(builder, loc, pair.second, loadedCounters);
+      Value producerValue = loadConditionCounter(pair.first, producer);
+      Value consumerValue = loadConditionCounter(pair.second, consumer);
       Value diff =
           builder.create<arith::SubIOp>(loc, producerValue, consumerValue);
       if (currentIsProducer) {
@@ -1519,9 +1538,9 @@ Value UpdateConditionInfoPass::addCrossCoreBlockConditions(
     // has to wait until both cores produced the same number of rounds.
     if (!currentIsProducer && isAIC && producerIsVector) {
       Value core0Value =
-          loadCounter(builder, loc, producerMemrefs[0], loadedCounters);
+          loadConditionCounter(producerMemrefs[0], producer);
       Value core1Value =
-          loadCounter(builder, loc, producerMemrefs[1], loadedCounters);
+          loadConditionCounter(producerMemrefs[1], producer);
       combineCondition(builder.create<arith::CmpIOp>(
           loc, arith::CmpIPredicate::eq, core0Value, core1Value));
     }
@@ -1530,28 +1549,17 @@ Value UpdateConditionInfoPass::addCrossCoreBlockConditions(
   return conditions;
 }
 
-// Read the counter held by `memref`.
+// Read the counter held by `memref` without consulting `loadedCounters`.
 //
 // Inside the condition build (`conditionLoadAnchor` is set) the load is
 // gathered in front of the condition of the current if op: a condition that
-// does not read the counter does not trigger a load. The loaded value is
-// cached in `loadedCounters`, so the later conditions of the loop reuse it
-// after it was read once.
-//
-// `loadedCounters` maps the counter address to the value that was loaded
-// from it.
-Value UpdateConditionInfoPass::loadCounter(
-    OpBuilder &builder, Location loc, Value memref,
-    DenseMap<Value, Value> &loadedCounters) {
-  auto it = loadedCounters.find(memref);
-  if (it != loadedCounters.end()) {
-    return it->second;
-  }
-
+// does not read the counter does not trigger a load. `conditionLoadTail` keeps
+// the loads of one condition next to each other, in front of the condition
+// arithmetic.
+Value UpdateConditionInfoPass::loadCounterFresh(OpBuilder &builder,
+                                                Location loc, Value memref) {
   OpBuilder loadBuilder(builder.getContext());
   if (conditionLoadAnchor) {
-    // Keep the loads of the condition next to each other, in front of the
-    // condition arithmetic.
     if (conditionLoadTail)
       loadBuilder.setInsertionPointAfter(conditionLoadTail);
     else
@@ -1566,8 +1574,30 @@ Value UpdateConditionInfoPass::loadCounter(
   markOp->setAttr(kMemrefExtVolatile, loadBuilder.getUnitAttr());
   if (conditionLoadAnchor)
     conditionLoadTail = markOp;
-  loadedCounters[memref] = loadOp.getResult();
   return loadOp.getResult();
+}
+
+// Read the counter held by `memref`.
+//
+// The load is placed right before the first condition that needs the value.
+// The loaded value is cached in `loadedCounters`, so the later conditions of
+// the same core reuse it. The cache only holds the counters owned by the
+// current core; the counters owned by the other core go through
+// loadCounterFresh.
+//
+// `loadedCounters` maps the counter address to the value that was loaded
+// from it.
+Value UpdateConditionInfoPass::loadCounter(
+    OpBuilder &builder, Location loc, Value memref,
+    DenseMap<Value, Value> &loadedCounters) {
+  auto it = loadedCounters.find(memref);
+  if (it != loadedCounters.end()) {
+    return it->second;
+  }
+
+  Value loaded = loadCounterFresh(builder, loc, memref);
+  loadedCounters[memref] = loaded;
+  return loaded;
 }
 
 // Increment the counter owned by `ifOp` at the end of its then block.
@@ -1688,10 +1718,10 @@ int UpdateConditionInfoPass::setCrossCoreCondition(
   Value oneConst = builder.create<arith::ConstantIntOp>(loc, 1, CONST_INT_TYPE);
 
   // ========== Part 2: Add cross-core conditions ==========
-  // The counters that are read by the conditions are kept, the update of the
-  // counter of this block reuses the value that was loaded here. The cache is
-  // shared by all the blocks of the loop: a counter is read once per
-  // iteration, every block that needs it reuses that value.
+  // A counter owned by the current core keeps using the loop wide cache, the
+  // update of the counter of this block reuses the value that was loaded
+  // here. A counter owned by the other core is loaded fresh for this block, so
+  // the progress the other core made since the previous block is observed.
   // The loads needed by the conditions of this block are gathered in front of
   // its condition, the conditions that do not need a counter do not load it.
   conditionLoadAnchor = ifOp;
@@ -2760,9 +2790,10 @@ int UpdateConditionInfoPass::updateIfConds(
   for (Operation *loopOp : mainLoopOps) {
     controlVarToLatestValue.clear();
 
-    // The counters read by the blocks of this loop are read once, the blocks
+    // The counters owned by the blocks of this loop are read once, the blocks
     // share the values. Every load is placed in front of the first condition
-    // of the loop that needs it.
+    // of the loop that needs it. Counters owned by the other core are read
+    // fresh for every if condition and do not use this cache.
     loadedCounters.clear();
 
     // Step1: Get intraCoreBuffers from pre-collected map

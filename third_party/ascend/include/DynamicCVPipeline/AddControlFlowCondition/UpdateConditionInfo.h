@@ -260,20 +260,32 @@ private:
 
   // Cross-core conditions of `ifOp`: consumer difference, producer difference
   // and the cube side alignment condition.
-  // The counters that are read by the conditions are collected in
-  // `loadedCounters`, the update of the counter of the block reuses them.
+  // A counter owned by the other core is read fresh for every if condition, so
+  // that the progress the other core made since the previous block is
+  // observed. A counter owned by the current core keeps using
+  // `loadedCounters`.
   Value addCrossCoreBlockConditions(
       OpBuilder &builder, Location loc, scf::IfOp ifOp, bool isAIC,
       Value zeroConst, DenseMap<int, Value> &vectorSSBufferMemrefs,
       SmallVector<SmallVector<Value>> ssbufferPtrs,
       DenseMap<Value, Value> &loadedCounters);
 
-  // Read the counter held by `memref`. The load is placed at the beginning of
-  // the main loop body, so that all the counter reads of a loop iteration are
-  // gathered in one place. `loadedCounters` caches the counters that were
-  // already loaded.
+  // Read the counter held by `memref`. The load is placed right before the
+  // first condition that needs the value, i.e. before the if op whose
+  // condition reads the counter. A condition that does not need the counter
+  // does not trigger a load. `loadedCounters` caches the counters owned by the
+  // current core: the condition loads are created in the body of the main
+  // loop, in front of the block that first needs them, so the later
+  // conditions of the same core reuse the cached value.
   Value loadCounter(OpBuilder &builder, Location loc, Value memref,
                     DenseMap<Value, Value> &loadedCounters);
+
+  // Read the counter held by `memref` without consulting `loadedCounters`.
+  // The load is placed at the condition anchor, like loadCounter does, so the
+  // fresh reads stay in front of the if condition. It is used for counters
+  // owned by the other core: every if condition has to observe the progress
+  // the other core made since the previous block was built.
+  Value loadCounterFresh(OpBuilder &builder, Location loc, Value memref);
 
   // Bump the counter owned by `ifOp` in the then block. The value that the
   // conditions loaded is reused, the counter has a single writer.
@@ -307,9 +319,11 @@ private:
   // condition arithmetic.
   Operation *conditionLoadAnchor = nullptr;
   Operation *conditionLoadTail = nullptr;
-  // Values of the counters already loaded in the current main loop, indexed by
-  // the address they were read from. The blocks of a loop share them, so that
-  // a counter is read once per iteration. It is reset for every main loop.
+  // Values of the counters owned by the current core, indexed by the address
+  // they were read from. The blocks of a loop share them, so that a local
+  // counter is read once per main loop. Counters owned by the other core are
+  // loaded fresh for every if condition and are not stored here. Reset for
+  // every main loop.
   DenseMap<Value, Value> loadedCounters;
   // The blocks every block depends on, keyed by block id. The blocks of the
   // same dependency chain share their ancestors, the blocks of two different
