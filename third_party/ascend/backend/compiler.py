@@ -1051,6 +1051,9 @@ def linalg_to_bin_enable_npu_compile_910_95(linalg: str, metadata, opt):
                 f"--vf-fusion-mode={vf_fusion_mode}",
             ]
 
+        if metadata.get("enable_lazy_loading") is not None:
+            _compile_option_list.append(f"--enable-lazy-loading={metadata['enable_lazy_loading']}")
+
         enable_preload = metadata["enable_preload"]
         if enable_preload is not None:
             _compile_option_list += [
@@ -1607,6 +1610,7 @@ class NPUOptions:
     enable_ubuf_saving: bool = None
     disable_size_align_for_cast: bool = None
     enable_preload: bool = None
+    enable_lazy_loading: Optional[bool] = None
     enable_auto_bind_sub_block: bool = None
     disable_tightly_coupled_buffer_reuse: bool = False
     enable_hivm_auto_cv_balance: bool = None

@@ -41,6 +41,11 @@ def tuning(monkeypatch):
     _load_definitions(BACKEND / "runtime/__init__.py", {"_patch_config_init"}, namespace)
     namespace["_patch_config_init"]()
     names = {
+        "_CV_AXES",
+        "_VF_AXES",
+        "_OPTIONAL_AXES",
+        "_pipeline_candidates",
+        "_check_positive_counts",
         "_ALL_PARAMS",
         "_DEFAULTS",
         "_VALID_VALUES",
@@ -300,3 +305,39 @@ def test_multibuffer_dictionary_order_does_not_change_autotune_key(tuning):
     assert {key: "cached"}[reordered] == "cached"
     changed = tuning.generate_key_and_configs(tuner, arg, multibuffer_mode={**MODE, "ub": 8})
     assert changed != key
+
+
+def test_pipeline_sweep_filters_conflicts_and_collapses_inactive_axes(tuning):
+    axes = dict(enable_dynamic_cv_pipeline=[False, True], enable_preload=[False, True],
+                set_workspace_multibuffer=[0, 2, 4], buf_slot_num_of_veccore=[2, 3],
+                buf_slot_num_of_crosscore=[1, 2], buf_slot_num_of_gm=[1],
+                vf_fusion_mode=["max-parallel", "all-op", "ub-aware-op"], vf_merge_level=[0, 1, 2])
+    base = tuning.Config({"BLOCK": 64}, num_stages=2)
+    for configs in (tuning.MixcvAutotuner.get_configs(**axes), tuning.get_max_configs(base, **axes),
+                    tuning._expand_configs_with_hints(None, [base], axes)):
+        # Five backend strategies and four DynamicCV depth pairs, with seven effective VF strategies.
+        assert len(configs) == len(set(configs)) == 9 * 7
+        for config in configs:
+            options = config.kwargs
+            if options["enable_dynamic_cv_pipeline"]:
+                assert not options["enable_preload"]
+                assert options["set_workspace_multibuffer"] == 0
+            else:
+                assert "buf_slot_num_of_veccore" not in options
+            if options["vf_fusion_mode"] == "ub-aware-op":
+                assert options["vf_merge_level"] == 0
+    assert base.kwargs == {"BLOCK": 64}
+
+
+def test_pipeline_ub_grid_and_lazy_loading(tuning):
+    configs = tuning.MixcvAutotuner.get_configs(
+        enable_dynamic_cv_pipeline=[True], buf_slot_num_of_veccore=[1, 2, 3],
+        buf_slot_num_of_crosscore=[1], buf_slot_num_of_gm=[1], vf_merge_level=[0],
+        multibuffer_mode=[dict(ub=m, gm=1, l1=1, l0c=1) for m in range(1, 5)])
+    assert len(configs) == 12
+    assert all(config.num_stages is None for config in configs)
+    backend = tuning.MixcvAutotuner.get_configs(enable_dynamic_cv_pipeline=[False],
+                                               set_workspace_multibuffer=[2], enable_lazy_loading=[True, False])
+    assert {cfg.kwargs["enable_lazy_loading"] for cfg in backend} == {True, False}
+    with pytest.raises(ValueError, match="No compatible"):
+        tuning.MixcvAutotuner.get_configs(enable_dynamic_cv_pipeline=[True], enable_preload=[True])

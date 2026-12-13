@@ -279,6 +279,18 @@ def ub_model_coordinates(options):
             or options.set_workspace_multibuffer not in (None, 0) or options.enable_preload is not False
             or options.enable_ubuf_saving):
         return None
+    # The PCB projection assumes the A5 split and default downstream fusion/marking rules.
+    if (getattr(options, "enable_auto_bind_sub_block", None) is False
+            or getattr(options, "enable_outer_main_loop", False)
+            or getattr(options, "vf_fusion_mode", None) not in (None, "max-parallel")
+            or getattr(options, "enable_vf_stack_limit", False)
+            or getattr(options, "limit_auto_multi_buffer_only_for_local_buffer", False)
+            or getattr(options, "limit_auto_multi_buffer_of_local_buffer", None) not in (None, "no-limit")
+            or getattr(options, "limit_auto_multi_buffer_buffer", None) not in (None, "no-limit")
+            or any(getattr(options, key, None) is not None for key in (
+                "hfusion_enable_multiple_consumer_fusion", "auto_vectorize_v2_max_fused_ops_num",
+                "prevec_max_fused_ops_num", "enable_lazy_loading", "enable_auto_vectorize_v2", "enable_flatten"))):
+        return None
     mode = dict(options.multibuffer_mode or ())
     d, m = options.buf_slot_num_of_veccore, mode.pop("ub", None)
     if mode == {"gm": 1, "l1": 1, "l0c": 1} and d in range(1, 4) and m in range(1, 5):

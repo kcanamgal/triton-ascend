@@ -84,6 +84,12 @@ class CostmodelRuntimeTest(unittest.TestCase):
                                         buf_slot_num_of_veccore=3, buf_slot_num_of_crosscore=1, buf_slot_num_of_gm=1,
                                         set_workspace_multibuffer=0)
         self.assertEqual(self.cm.ub_model_coordinates(options), (3, 4))
+        for key, value in {"enable_auto_bind_sub_block": False, "enable_outer_main_loop": True,
+                           "vf_fusion_mode": "all-op", "enable_vf_stack_limit": True,
+                           "limit_auto_multi_buffer_of_local_buffer": "no-l0c",
+                           "prevec_max_fused_ops_num": 8, "enable_lazy_loading": True}.items():
+            with self.subTest(key=key):
+                self.assertIsNone(self.cm.ub_model_coordinates(types.SimpleNamespace(**vars(options), **{key: value})))
         options.enable_preload = True
         self.assertIsNone(self.cm.ub_model_coordinates(options))
         options.enable_preload = False

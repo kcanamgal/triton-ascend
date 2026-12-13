@@ -315,7 +315,7 @@ def _expand_configs_with_hints(fn, configs, config_hints: Dict[str, object]):
                 else:
                     new_kwargs[key] = value
             expanded_configs.append(_clone_config_with_kwargs(config, new_kwargs, num_stages))
-    return expanded_configs
+    return _pipeline_candidates(expanded_configs)
 
 
 class AutoTilingTuner(Autotuner):
@@ -3111,7 +3111,61 @@ def autotune(configs, key, prune_configs_by=None, reset_to_zero=None, restore_va
     return decorator
 
 
-_ALL_PARAMS = {
+# Pipeline axes are opt-in. Do not multiply legacy preset sizes or inject None defaults.
+_CV_AXES = {
+    "enable_dynamic_cv_pipeline", "enable_outer_main_loop", "enable_mixed_cv", "enable_preload",
+    "disable_auto_inject_block_sync",
+    "enable_lazy_loading", "buf_slot_num_of_veccore", "buf_slot_num_of_crosscore", "buf_slot_num_of_gm",
+}
+_VF_AXES = {
+    "vf_fusion_mode", "vf_merge_level", "enable_vf_stack_limit", "hfusion_enable_multiple_consumer_fusion",
+    "enable_auto_vectorize_v2", "enable_flatten", "auto_vectorize_v2_max_fused_ops_num", "prevec_max_fused_ops_num",
+}
+_OPTIONAL_AXES = _CV_AXES | _VF_AXES | {"multibuffer"}
+
+
+def _pipeline_candidates(configs):
+    """Keep distinct A5 strategies when expanding pipeline and VF axes."""
+    selected = []
+    seen = set()
+    for config in configs:
+        options = config.kwargs
+        if not (_CV_AXES | _VF_AXES).intersection(options):
+            selected.append(config)
+            continue
+        if "enable_dynamic_cv_pipeline" not in options and options.get("enable_preload"):
+            options["enable_dynamic_cv_pipeline"] = False
+        if options.get("enable_dynamic_cv_pipeline"):
+            if options.get("enable_preload") or options.get("enable_mixed_cv") is False:
+                continue
+            mode = dict(options.get("multibuffer_mode") or ())
+            if options.get("set_workspace_multibuffer") or mode.get("gm", 1) > 1:
+                continue
+            options.pop("disable_auto_inject_block_sync", None)
+            options.setdefault("enable_preload", False)
+            options.setdefault("set_workspace_multibuffer", 0)
+            options.pop("enable_lazy_loading", None)
+        elif options.get("enable_dynamic_cv_pipeline") is False:
+            for key in ("buf_slot_num_of_veccore", "buf_slot_num_of_crosscore", "buf_slot_num_of_gm",
+                        "enable_outer_main_loop"):
+                options.pop(key, None)
+            if options.get("set_workspace_multibuffer") == 0:
+                if options.get("enable_preload"):
+                    continue
+                options.pop("enable_lazy_loading", None)
+        if options.get("enable_auto_vectorize_v2") is False:
+            options.pop("auto_vectorize_v2_max_fused_ops_num", None)
+        if options.get("vf_fusion_mode") == "ub-aware-op":
+            options["vf_merge_level"] = 0
+        if config not in seen:
+            seen.add(config)
+            selected.append(config)
+    if configs and not selected:
+        raise ValueError("No compatible CV pipeline configurations remain after expansion")
+    return selected
+
+
+_ALL_PARAMS = _OPTIONAL_AXES | {
     "num_stages",
     "multibuffer_mode",
     "unit_flag",
@@ -3140,14 +3194,14 @@ _DEFAULTS = {
 _VALID_VALUES = {
     "num_stages": [1, 2],
     "limit_auto_multi_buffer_of_local_buffer": ["no-limit", "no-l0c"],
-    "set_workspace_multibuffer": [2, 4],
+    "set_workspace_multibuffer": [0, 2, 4],
     "tile_mix_vector_loop": [2, 4, 8],
     "tile_mix_cube_loop": [2, 4, 8],
 }
 
 _CUBE_PARAMS = {"num_stages", "multibuffer_mode", "unit_flag", "limit_auto_multi_buffer_of_local_buffer"}
 
-_MIXCV_PARAMS = {
+_MIXCV_PARAMS = _OPTIONAL_AXES | {
     "num_stages",
     "multibuffer_mode",
     "unit_flag",
@@ -3160,7 +3214,7 @@ _MIXCV_PARAMS = {
     "enable_ubuf_saving",
 }
 
-_VECTOR_PARAMS = {
+_VECTOR_PARAMS = _VF_AXES | {
     "num_stages",
     "multibuffer_mode",
     "enable_ubuf_saving",
@@ -3188,7 +3242,24 @@ def _check_multibuffer_mode_list(values, param_name):
         return False
 
 
+def _check_positive_counts(values, _name):
+    return isinstance(values, (tuple, list)) and bool(values) and all(type(v) is int and v > 0 for v in values)
+
+
 _VALIDATION_RULES = {
+    **{key: {"desc": "expected boolean values", "check": _check_boolean_list}
+       for key in _OPTIONAL_AXES if key.startswith(("enable_", "disable_", "hfusion_")) or key == "multibuffer"},
+    **{key: {"desc": "expected positive integer counts", "check": _check_positive_counts}
+       for key in _OPTIONAL_AXES if key.startswith("buf_slot_") or key.endswith("_ops_num")},
+    "vf_fusion_mode": {
+        "desc": "expected max-parallel, all-op or ub-aware-op",
+        "check": lambda values, key: _check_string_in_set(values, ("max-parallel", "all-op", "ub-aware-op"), key),
+    },
+    "vf_merge_level": {
+        "desc": "expected merge levels 0, 1 or 2",
+        "check": lambda values, key: _check_int_in_set(values, (0, 1, 2), key)
+        and all(type(v) is int for v in values),
+    },
     "multibuffer_mode": {
         "desc": "must be a non-empty list/tuple of mode dictionaries (or cached pairs) with str keys and int counts",
         "check": _check_multibuffer_mode_list,
@@ -3266,6 +3337,8 @@ class BaseAutotuner:
         # Collect parameter values, using defaults for missing ones
         param_values = {}
         for p in sorted(self.supported_params):
+            if p in _OPTIONAL_AXES and p not in kwargs:
+                continue
             if p == "multibuffer_mode" and p not in kwargs:
                 continue
             if p == "num_stages" and "multibuffer_mode" in kwargs:
@@ -3273,11 +3346,13 @@ class BaseAutotuner:
             if p in kwargs:
                 param_values[p] = kwargs[p]
             else:
+                if _CV_AXES.intersection(kwargs):
+                    continue
                 param_values[p] = self.default_params.get(p, [None])
 
         keys = list(param_values.keys())
         values = list(param_values.values())
-        combos = list(itertools.product(*values))
+        combos = itertools.product(*values)
 
         configs = []
         for combo in combos:
@@ -3291,7 +3366,7 @@ class BaseAutotuner:
                     config_kwargs[pname] = val
 
             configs.append(Config(kwargs=config_kwargs, num_stages=num_stages_val))
-        return configs
+        return _pipeline_candidates(configs)
 
 
 CubeAutotuner = BaseAutotuner(operator_name="cube", supported_params=_CUBE_PARAMS, default_params=_DEFAULTS,
@@ -3315,7 +3390,9 @@ def get_autotune_cube_config(**kwargs: Any) -> List[triton.Config]:
 
 def get_autotune_cv_config(**kwargs: Any) -> List[triton.Config]:
     """
-    Generate autotune configuration for the mixcv operator.
+    Generate mixed Cube/Vector configurations. Explicit enable_dynamic_cv_pipeline
+    selects a pipeline sweep without the legacy tile and workspace presets.
+    Optional axes include buffer depths, preload, lazy loading, VF fusion and merge.
     Supported parameters: num_stages, unit_flag, limit_auto_multi_buffer_only_for_local_buffer,
                 limit_auto_multi_buffer_of_local_buffer, set_workspace_multibuffer,
                 enable_hivm_auto_cv_balance, tile_mix_vector_loop, tile_mix_cube_loop, enable_ubuf_saving
@@ -3370,6 +3447,8 @@ def get_max_configs(config, kernel_type="mixcv", **kwargs):
     if has_mode and ("num_stages" in kwargs or base_num_stages is not None):
         raise ValueError("num_stages and multibuffer_mode cannot be specified together")
     for param in sorted(supported):
+        if param in _OPTIONAL_AXES and param not in kwargs:
+            continue
         if param == "multibuffer_mode" and param not in kwargs and param not in base_kwargs:
             continue
         if has_mode and param == "num_stages" and param not in kwargs:
@@ -3386,6 +3465,8 @@ def get_max_configs(config, kernel_type="mixcv", **kwargs):
             val_list = [base_kwargs[param]]
         else:
             # Otherwise fall back to defaults
+            if _CV_AXES.intersection(kwargs) or _CV_AXES.intersection(base_kwargs):
+                continue
             val_list = _DEFAULTS.get(param, [None])
 
         # Validate the value list
@@ -3398,7 +3479,7 @@ def get_max_configs(config, kernel_type="mixcv", **kwargs):
     # Cartesian product of all parameter lists
     keys = list(param_values.keys())
     values = list(param_values.values())
-    combos = list(itertools.product(*values))
+    combos = itertools.product(*values)
 
     new_configs = []
     for combo in combos:
@@ -3420,7 +3501,7 @@ def get_max_configs(config, kernel_type="mixcv", **kwargs):
                             ir_override=config.ir_override)
         new_configs.append(new_config)
 
-    return new_configs
+    return _pipeline_candidates(new_configs)
 
 
 def max_autotune(configs, key, kernel_type="mixcv", prune_configs_by=None, reset_to_zero=None, restore_value=None,
